@@ -1,0 +1,23 @@
+# Runtime and loop status artifacts
+/status/
+/run.log
+/run.log.old_*
+/reproduce_report.md
+/HALT_REPORT.md
+
+# Generated outputs
+/output/
+/outputs/
+
+# Local data links / machine-specific data mounts
+/data/
+
+# Legacy symlink alias
+/codes
+
+# Python caches
+**/__pycache__/
+**/*.pyc
+
+# Generated model init checkpoints
+/code/netInitModels/*.pth

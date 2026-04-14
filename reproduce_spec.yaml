@@ -1,0 +1,26 @@
+# Reproduce Spec for conformal_bci decision distribution results
+# Generated: 2026-04-13
+
+seeds:
+  bcic_rand_seed: 20190821
+  bcic_calib_seed: 42
+  korea_rand_seed: 20190821
+
+tolerances:
+  # All files match within machine epsilon (floating point)
+  decision_stats_combined_csv: 1.0e-10
+  paired_decision_distribution_bcic_csv: 1.0e-10
+  paired_decision_distribution_korea_csv: 1.0e-10
+  paired_coverage_selective_risk_bcic_csv: 1.0e-10
+  paired_coverage_selective_risk_korea_csv: 1.0e-10
+
+subjects:
+  bcic: [001, 002, 003, 004, 005, 006, 007, 008, 009]  # 9 subjects
+  korea: 54 subjects (001-054)
+
+notes:
+  - BCIC within_session1/2 use original_logs_backup (80/20 train/test split)
+  - BCIC cross_session uses optimized training logs (same results as reference)
+  - Korea training uses ho_train_korea_62.py with REST fix applied
+  - REST fix: cp_utils.py read_rest_data guard changed from raise to return
+    (zombie branch - self.rest_data never read in cp_utils.py)
