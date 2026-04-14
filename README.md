@@ -4,6 +4,8 @@
 
 This repository keeps the conformal BCI pipeline runnable in a standalone way.
 
+To download both datasets, see `data/download/`.
+
 Current default behavior is **training-only**:
 - run Korea + BCIC training
 - stop after training logs are generated
@@ -74,3 +76,4 @@ conformal_bci/
 - Parse/stats/compare scripts are kept in-repo, but not run by `run_all.sh`.
 - Korea raw data is symlinked (~61G), never copied.
 - Training uses GPU 0 (NVIDIA RTX A5000).
+- Dataset download instructions and helper scripts are in `data/download/README.md`.

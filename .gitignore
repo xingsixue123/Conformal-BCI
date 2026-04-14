@@ -10,7 +10,9 @@
 /outputs/
 
 # Local data links / machine-specific data mounts
-/data/
+/data/*
+!/data/download/
+!/data/download/**
 
 # Legacy symlink alias
 /codes
