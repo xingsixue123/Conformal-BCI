@@ -139,7 +139,10 @@ class ConformalPredictor:
                 print(f"  Cross-session (session2_calib): Using {len(baseline_rest)} REST samples from session2")
 
             elif cross_session_calib_selection == 'mixed_calib':
-                np.random.seed(0)
+                # Deterministic chronological halves to mirror the calibration-data
+                # selection in _create_cross_session_splits: last half of session1
+                # baseline (most recent before deployment) + first half of session2
+                # baseline (start of deployment session).
                 if baseline_indices is not None:
                     session1_baseline = [rest_session1[i] for i in range(len(rest_session1)) if i in baseline_indices]
                     session2_baseline = [rest_session2[i] for i in range(len(rest_session2)) if i in baseline_indices]
@@ -150,11 +153,11 @@ class ConformalPredictor:
                 n_select_s1 = len(session1_baseline) // 2
                 n_select_s2 = len(session2_baseline) // 2
 
-                idx_s1 = np.random.permutation(len(session1_baseline))[:n_select_s1]
-                idx_s2 = np.random.permutation(len(session2_baseline))[:n_select_s2]
-
-                baseline_rest = ([session1_baseline[i] for i in idx_s1] + [session2_baseline[i] for i in idx_s2])
-                print(f"  Cross-session (mixed_calib): Using {n_select_s1} (s1) + {n_select_s2} (s2) = {len(baseline_rest)} REST samples")
+                baseline_rest = (
+                    session1_baseline[-n_select_s1:]
+                    + session2_baseline[:n_select_s2]
+                )
+                print(f"  Cross-session (mixed_calib, chronological): Using last {n_select_s1} (s1) + first {n_select_s2} (s2) = {len(baseline_rest)} REST samples")
 
             else:
                 raise ValueError(f"Unknown cross_session_calib_selection: {cross_session_calib_selection}")
@@ -343,8 +346,11 @@ class ConformalPredictor:
                 uncertain += 1
         
         # Compute precision and recall
+        # Recall denominator includes wrong-decisive trials: a wrong singleton is
+        # also a failure to deliver the true label (a false negative), so it counts
+        # against recall as well as precision.
         precision = singleton_correct / (singleton_correct + singleton_wrong + 1e-10)
-        recall = singleton_correct / (singleton_correct + uncertain + 1e-10)
+        recall = singleton_correct / (singleton_correct + singleton_wrong + uncertain + 1e-10)
         
         # Compute F-beta
         beta_squared = beta ** 2
@@ -524,7 +530,8 @@ class ConformalPredictor:
             n_wd = np.sum((preds != true_labels) & decisive_mask)
             
             precision = n_cd / (n_cd + n_wd + 1e-10)
-            recall = n_cd / (n_cd + n_abs + 1e-10)
+            # Recall denominator includes wrong-decisive trials (false negatives).
+            recall = n_cd / (n_cd + n_wd + n_abs + 1e-10)
             
             beta_squared = self.f_beta ** 2
             f_beta = ((1 + beta_squared) * precision * recall) / \
@@ -554,8 +561,13 @@ class ConformalPredictor:
         # --- Conformal prediction path (selective gating) ---
         if self.optimize_params:
             if self.method in ['RAPS', 'RAPS-UW']:
+                # DISJOINT SPLIT: tune lambda on the first half of the
+                # calibration set only, so lambda* is independent of the
+                # second half from which q_hat is computed (use_ltt branch
+                # below). Preserves split-conformal validity.
+                n_half = len(softmax_scores) // 2
                 optimal_lambda, f_lambda = self.optimize_reg_lambda(
-                    softmax_scores, true_labels
+                    softmax_scores[:n_half], true_labels[:n_half]
                 )
                 if optimal_lambda is not None:
                     self.reg_lambda = optimal_lambda

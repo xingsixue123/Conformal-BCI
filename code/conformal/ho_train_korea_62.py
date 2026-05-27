@@ -118,7 +118,7 @@ class TrainingConfig:
     
     # Training parameters
     batch_size: int = 16
-    rand_seed: int = 20190821
+    rand_seed: int = 42
     train_data_to_use: float = 1.0
     
     # Model initialization
@@ -143,13 +143,16 @@ class TrainingConfig:
     cross_session_calib_selection: str = 'session1_calib'
     
     # For within_session splits
-    within_session_split_ratio: float = 0.5
+    within_session_split_ratio: float = 0.75   # train_pool = 75% of session; test = 25%
     custom_train_idx: Optional[List[int]] = None
     custom_test_idx: Optional[List[int]] = None
-    
-    # Data split ratios
+
+    # Data split ratios — CROSS-SESSION uses these (keep at 0.25: Pool1/Pool2 = 25%)
     validation_ratio: float = 0.25
     calibration_ratio: float = 0.25
+    # WITHIN-SESSION only: 1/6 of the 75% train_pool -> 25 (OpenBMI) trials each
+    within_validation_ratio: float = 1.0 / 6
+    within_calibration_ratio: float = 1.0 / 6
     valid_is_test: bool = False
     
     # Conformal prediction settings
@@ -166,61 +169,58 @@ class TrainingConfig:
 
 
 # ==================== Data Splitter ====================
-# EXACT COPY from ho_train_korea_62.py
+# Chronological splits: trial file order = recording order (verified for OpenBMI).
+# Test/calib are always temporally-causal: calibration trials precede test trials.
 class DataSplitter:
-    """Handle different data splitting strategies"""
-    
+    """Handle different data splitting strategies (chronological, deterministic)."""
+
     @staticmethod
     def split_cross_session(data, train_session: str = '0', test_session: str = '1',
-                           calib_ratio: float = 0.25, seed: int = 42):
-        """Cross-session split with reserved calibration from test session"""
+                           calib_ratio: float = 0.25):
+        """Cross-session split. Reserved calibration is the chronological PREFIX of the test session;
+        test is the chronological suffix. Train session indices stay in file (= recording) order.
+        """
         if len(data.labels[0]) <= 4:
             raise ValueError("Data doesn't contain session information")
-        
+
         idx_train = [i for i, x in enumerate(data.labels) if x[4] == train_session]
         idx_test_all = [i for i, x in enumerate(data.labels) if x[4] == test_session]
-        
+
         if len(idx_train) == 0:
             raise ValueError(f"No data found for training session '{train_session}'")
         if len(idx_test_all) == 0:
             raise ValueError(f"No data found for testing session '{test_session}'")
-        
-        np.random.seed(seed)
-        idx_test_shuffled = np.random.permutation(idx_test_all).tolist()
-        
-        n_test_calib = int(len(idx_test_shuffled) * calib_ratio)
-        idx_test_calib = idx_test_shuffled[:n_test_calib]
-        idx_test = idx_test_shuffled[n_test_calib:]
-        
+
+        n_test_calib = int(len(idx_test_all) * calib_ratio)
+        idx_test_calib = idx_test_all[:n_test_calib]
+        idx_test = idx_test_all[n_test_calib:]
+
         train_session_name = "session1" if train_session == '0' else "session2"
         test_session_name = "session1" if test_session == '0' else "session2"
-        
-        print(f"  Train session ({train_session_name}): {len(idx_train)} samples")
-        print(f"  Test session ({test_session_name}): {len(idx_test)} test + {len(idx_test_calib)} reserved calib")
-        
+
+        print(f"  Train session ({train_session_name}): {len(idx_train)} samples (chronological)")
+        print(f"  Test session ({test_session_name}): {len(idx_test_calib)} reserved calib (head) + {len(idx_test)} test (tail)")
+
         return idx_train, idx_test, idx_test_calib
-    
+
     @staticmethod
-    def split_within_session(data, session: str, train_ratio: float = 0.5, seed: int = 42):
-        """Within-session split"""
+    def split_within_session(data, session: str, train_ratio: float = 0.5):
+        """Within-session split: chronological prefix is the train pool, suffix is test."""
         if len(data.labels[0]) <= 4:
             raise ValueError("Data doesn't contain session information")
-        
+
         session_idx = [i for i, x in enumerate(data.labels) if x[4] == session]
-        
+
         if len(session_idx) == 0:
             raise ValueError(f"No data found for session '{session}'")
-        
-        np.random.seed(seed)
-        session_idx_shuffled = np.random.permutation(session_idx).tolist()
-        
-        split_point = int(len(session_idx_shuffled) * train_ratio)
-        idx_train = session_idx_shuffled[:split_point]
-        idx_test = session_idx_shuffled[split_point:]
-        
+
+        split_point = int(len(session_idx) * train_ratio)
+        idx_train = session_idx[:split_point]
+        idx_test = session_idx[split_point:]
+
         session_name = "session1" if session == '0' else "session2"
-        print(f"Within-{session_name} split: {len(idx_train)} train, {len(idx_test)} test samples")
-        
+        print(f"Within-{session_name} chronological split: {len(idx_train)} train pool (head), {len(idx_test)} test (tail)")
+
         return idx_train, idx_test
     
     @staticmethod
@@ -237,9 +237,13 @@ class DataSplitter:
         n_total = len(train_data)
         
         if calib_ratio > 0:
-            train_size = int(n_total * (1 - val_ratio - calib_ratio))
-            val_size = int(n_total * val_ratio)
-            
+            # round() not int(): 1/6 as a float is 0.16666..., so int(150*1/6)=24
+            # (want 25). Take val/calib by round(), train = remainder.
+            # Exact for 0.25 / 0.5 ratios (no cross-session change).
+            val_size = round(n_total * val_ratio)
+            calib_size = round(n_total * calib_ratio)
+            train_size = n_total - val_size - calib_size
+
             train_idx = list(range(0, train_size))
             val_idx = list(range(train_size, train_size + val_size))
             calib_idx = list(range(train_size + val_size, n_total))
@@ -282,34 +286,31 @@ class SubjectTrainer:
         
         print(f"\nSubject {subject}: {len(sub_data.labels)} total samples")
         
-        # Split train/test based on strategy
+        # Split train/test based on strategy (chronological, deterministic)
         if self.config.split_strategy == 'cross_session':
             idx_train, idx_test, idx_test_calib = DataSplitter.split_cross_session(
-                sub_data, 
-                self.config.train_session, 
+                sub_data,
+                self.config.train_session,
                 self.config.test_session,
                 self.config.calibration_ratio,
-                self.config.rand_seed
             )
-            
+
             train_session_name = "session1" if self.config.train_session == '0' else "session2"
             test_session_name = "session1" if self.config.test_session == '0' else "session2"
             print(f"Cross-session: Train on {train_session_name}, test on {test_session_name}")
             print(f"  Calibration selection: {self.config.cross_session_calib_selection}")
-            
+
         elif self.config.split_strategy == 'within_session1':
             idx_train, idx_test = DataSplitter.split_within_session(
                 sub_data, session='0',
                 train_ratio=self.config.within_session_split_ratio,
-                seed=self.config.rand_seed
             )
             idx_test_calib = None
-            
+
         elif self.config.split_strategy == 'within_session2':
             idx_train, idx_test = DataSplitter.split_within_session(
                 sub_data, session='1',
                 train_ratio=self.config.within_session_split_ratio,
-                seed=self.config.rand_seed
             )
             idx_test_calib = None
             
@@ -355,17 +356,20 @@ class SubjectTrainer:
                 else:
                     calib_data = None
             else:
+                # within-session uses its own (decoupled) ratios; custom keeps the originals
+                if self.config.split_strategy in ('within_session1', 'within_session2'):
+                    val_r   = self.config.within_validation_ratio
+                    calib_r = self.config.within_calibration_ratio
+                else:
+                    val_r   = self.config.validation_ratio
+                    calib_r = self.config.calibration_ratio
                 if self.config.use_conformal:
                     train_data, val_data, calib_data = DataSplitter.create_train_val_calib_split(
-                        train_data, 
-                        self.config.validation_ratio,
-                        self.config.calibration_ratio
+                        train_data, val_r, calib_r
                     )
                 else:
                     train_data, val_data, calib_data = DataSplitter.create_train_val_calib_split(
-                        train_data, 
-                        self.config.validation_ratio,
-                        0.0
+                        train_data, val_r, 0.0
                     )
         
         # Print final split sizes
@@ -413,69 +417,74 @@ class SubjectTrainer:
         return baseline_indices
     
     def _create_cross_session_splits(self, train_data, test_calib_data):
-        """Create val/calib splits for cross-session.
-        EXACT COPY from ho_train_korea_62.py
+        """Chronological val/calib splits for cross-session.
+
+        train_data on entry holds all session1 trials in recording order.
+        Layout (n = len(train_data)):
+            train:                  [0                                 : n*(1 - val_r - calib_r))
+            val:                    [n*(1 - val_r - calib_r)            : n*(1 - calib_r))
+            reserved-calib pool s1: [n*(1 - calib_r)                    : n)
+
+        train + val are identical across all 3 calib_selection variants, so the
+        base model is comparable. Calibration:
+          - session1_calib  -> the s1 tail pool
+          - session2_calib  -> test_calib_data (s2 chronological head)
+          - mixed_calib     -> last half of the s1 tail pool + first half of the s2 head pool
+                               (deterministic; both halves abut the test boundary)
         """
         calib_selection = self.config.cross_session_calib_selection
-        
-        # Always split train into train + val
-        n_train = len(train_data)
-        val_size = int(n_train * self.config.validation_ratio)
-        train_size = n_train - val_size
-        
+
+        n = len(train_data)
+        val_ratio = self.config.validation_ratio
+        calib_ratio = self.config.calibration_ratio
+
+        train_size = int(n * (1 - val_ratio - calib_ratio))
+        val_size = int(n * val_ratio)
+
         val_data = copy.deepcopy(train_data)
+        calib_session1_pool = copy.deepcopy(train_data)
+        calib_session1_pool.createPartialDataset(list(range(train_size + val_size, n)))
+        val_data.createPartialDataset(list(range(train_size, train_size + val_size)))
         train_data.createPartialDataset(list(range(train_size)))
-        val_data.createPartialDataset(list(range(train_size, n_train)))
-        
+
+        print(f"  Cross-session chronological layout: train={len(train_data)} (s1 head), "
+              f"val={len(val_data)} (s1 mid), reserved-calib-s1={len(calib_session1_pool)} (s1 tail), "
+              f"reserved-calib-s2={len(test_calib_data)} (s2 head)")
+
         if calib_selection == 'session1_calib':
-            calib_ratio_adjusted = self.config.calibration_ratio / (1 - self.config.validation_ratio)
-            train_data, calib_data = self._split_train_calib(train_data, calib_ratio_adjusted)
-            print(f"  Using session1 calibration: {len(calib_data)} samples")
-            
+            calib_data = calib_session1_pool
+            print(f"  Using session1 calibration: {len(calib_data)} samples (s1 tail)")
+
         elif calib_selection == 'session2_calib':
-            # Ensure the base training set size matches the other calibration
-            # selection strategies by removing an equivalent number of
-            # calibration samples from the training session even though the
-            # calibration data will be taken from the test session. This keeps
-            # the base model trained on the same amount of data across
-            # session1/session2/mixed calibration choices.
-            calib_ratio_adjusted = self.config.calibration_ratio / (1 - self.config.validation_ratio)
-            train_data, _calib_from_train = self._split_train_calib(train_data, calib_ratio_adjusted)
             calib_data = test_calib_data
-            print(f"  Using session2 calibration: {len(calib_data)} samples; adjusted train to remove {len(_calib_from_train) if hasattr(_calib_from_train, '__len__') else 'N/A'} samples")
-            
+            print(f"  Using session2 calibration: {len(calib_data)} samples (s2 head)")
+
         elif calib_selection == 'mixed_calib':
-            calib_ratio_adjusted = self.config.calibration_ratio / (1 - self.config.validation_ratio)
-            train_data, calib_session1 = self._split_train_calib(train_data, calib_ratio_adjusted)
-            
-            np.random.seed(0)
-            
-            n_calib_s1 = len(calib_session1)
-            n_calib_s2 = len(test_calib_data)
-            
-            n_select_s1 = n_calib_s1 // 2
-            idx_s1_shuffled = np.random.permutation(n_calib_s1).tolist()
-            idx_s1_selected = idx_s1_shuffled[:n_select_s1]
-            
-            n_select_s2 = n_calib_s2 // 2
-            idx_s2_shuffled = np.random.permutation(n_calib_s2).tolist()
-            idx_s2_selected = idx_s2_shuffled[:n_select_s2]
-            
-            calib_s1_subset = copy.deepcopy(calib_session1)
-            calib_s1_subset.createPartialDataset(idx_s1_selected)
-            
+            n_s1 = len(calib_session1_pool)
+            n_s2 = len(test_calib_data)
+            n_pick_s1 = n_s1 // 2
+            n_pick_s2 = n_s2 // 2
+
+            # Deterministic chronological halves abutting the test boundary:
+            # last n_pick_s1 of s1 pool (most recent before deployment),
+            # first n_pick_s2 of s2 pool (start of deployment session).
+            s1_idx = list(range(n_s1 - n_pick_s1, n_s1))
+            s2_idx = list(range(n_pick_s2))
+
+            calib_s1_subset = copy.deepcopy(calib_session1_pool)
+            calib_s1_subset.createPartialDataset(s1_idx)
             calib_s2_subset = copy.deepcopy(test_calib_data)
-            calib_s2_subset.createPartialDataset(idx_s2_selected)
-            
+            calib_s2_subset.createPartialDataset(s2_idx)
+
             from torch.utils.data import ConcatDataset
             calib_data = ConcatDataset([calib_s1_subset, calib_s2_subset])
-            
-            print(f"  Using mixed calibration: {len(calib_s1_subset)} (s1, half of {n_calib_s1}) + "
-                  f"{len(calib_s2_subset)} (s2, half of {n_calib_s2}) = {len(calib_data)} total")
-            
+
+            print(f"  Using mixed calibration (chronological): {n_pick_s1} from s1 tail "
+                  f"+ {n_pick_s2} from s2 head = {len(calib_data)} total")
+
         else:
             raise ValueError(f"Unknown cross_session_calib_selection: {calib_selection}")
-        
+
         return val_data, calib_data
     
     def _split_train_calib(self, train_data, calib_ratio):
